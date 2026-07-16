@@ -1,0 +1,117 @@
+import io
+import re
+from collections import Counter
+
+import pymupdf
+from markitdown import MarkItDown, StreamInfo
+
+
+class IngestionError(Exception):
+    pass
+
+
+# OCR strategy: full-page Tesseract (installed in the Docker image) on pages
+# with no selectable text. Tesseract runs in-process, per page, stateless —
+# there is no instance to launch, pool, or keep warm. If we ever switch to an
+# onnx engine (RapidOCR/PaddleOCR), load its model ONCE here at module level,
+# mirroring _MARKITDOWN below.
+_MARKITDOWN = MarkItDown(enable_plugins=False)  # built once, reused every call
+
+_IMAGE_TAG = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_LINK = re.compile(r"\[([^\]]+)\]\([^)]*\)")
+_HYPHEN_BREAK = re.compile(r"(\w)-\n(\w)")
+_PAGE_NUMBER = re.compile(
+    r"^\s*(page\s+\d+(\s*(of|/)\s*\d+)?|\d+\s*(of|/)\s*\d+|\d{1,2})\s*$",
+    re.IGNORECASE,
+)
+_BULLET = re.compile(r"^[ \t]*[•·▪◦*][ \t]+", re.MULTILINE)
+_STRIKETHROUGH = re.compile(r"~~(.*?)~~")
+_INLINE_GLYPH_BULLET = re.compile(r"\s+[¢]«?[ \t]*|\s+e«[ \t]*")  # OCR misreads of PDF bullets
+_OCR_E_BULLET = re.compile(r"^[ \t]*e«?[ \t]+(?=[A-Za-z0-9])", re.MULTILINE)  # line-start 'e' bullet
+_EMPTY_HEADING = re.compile(r"^#{1,6}\s*$")
+
+_OCR_DPI = 300  # 150 loses bottom-of-page text on dense resumes; 300 and 400 test identical
+
+
+def preprocess(md: str) -> str:
+    md = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", md)  # keep \n and \t; postgres rejects NUL
+    md = md.replace("\r\n", "\n").replace(" ", " ")  # nbsp -> space
+    md = _IMAGE_TAG.sub("", md)
+    md = _LINK.sub(r"\1", md)
+    md = _HYPHEN_BREAK.sub(r"\1\2", md)
+    md = _STRIKETHROUGH.sub(r"\1", md)  # pymupdf wraps misrendered glyphs in ~~..~~; keep content
+    md = _INLINE_GLYPH_BULLET.sub("\n- ", md)
+    md = _OCR_E_BULLET.sub("- ", md)
+    lines = [line.rstrip() for line in md.split("\n")]
+    lines = [line for line in lines if not _PAGE_NUMBER.match(line) and not _EMPTY_HEADING.match(line)]
+    # running headers/footers: short non-heading, non-bullet lines repeated 3+ times
+    counts = Counter(
+        line for line in lines
+        if 0 < len(line) <= 60 and not line.startswith(("#", "-", "*"))
+    )
+    repeated = {line for line, n in counts.items() if n >= 3}
+    lines = [line for line in lines if line not in repeated]
+    md = "\n".join(lines)
+    md = _BULLET.sub("- ", md)
+    md = re.sub(r"\n{3,}", "\n\n", md)
+    return md.strip()
+
+
+def _ocr_page(page: "pymupdf.Page") -> str:
+    """Whole-page OCR at fixed DPI — always the full page, never regions.
+    Deterministic, unlike pymupdf4llm's internal OCR (no DPI control, observed
+    truncating dense pages), which must never be used as the OCR path."""
+    return page.get_text(textpage=page.get_textpage_ocr(dpi=_OCR_DPI, full=True))
+
+
+def _pdf_to_markdown(data: bytes) -> tuple[str, bool]:
+    """Per-page routing with two deterministic primitives, no layout ML:
+    pages with a text layer extract via raw get_text(sort=True); textless pages
+    (scanned, or text drawn as vector outlines) get full-page Tesseract.
+    pymupdf4llm was removed after it dropped content on text pages and
+    truncated dense OCR pages — do not reintroduce it."""
+    ocr_used = False
+    try:
+        with pymupdf.open(stream=data, filetype="pdf") as doc:
+            parts = []
+            for page in doc:
+                text = page.get_text(sort=True).strip()
+                if text:
+                    parts.append(text)
+                    continue
+                try:
+                    parts.append(_ocr_page(page))
+                    ocr_used = True
+                except RuntimeError:
+                    continue  # no OCR engine locally: keep the pages we have
+            return "\n\n".join(parts), ocr_used
+    except Exception as e:
+        raise IngestionError(f"could not parse PDF ({e.__class__.__name__})") from e
+
+
+def _docx_to_markdown(data: bytes) -> str:
+    if not data.startswith(b"PK"):
+        raise IngestionError("could not parse DOCX (not a valid .docx file)")
+    try:
+        result = _MARKITDOWN.convert_stream(
+            io.BytesIO(data), stream_info=StreamInfo(extension=".docx")
+        )
+        return result.text_content
+    except Exception as e:
+        raise IngestionError(f"could not parse DOCX ({e.__class__.__name__})") from e
+
+
+def to_markdown(filename: str, data: bytes) -> tuple[str, bool]:
+    """Returns (markdown, ocr_used). ocr_used=True iff any PDF page needed Tesseract."""
+    name = filename.lower()
+    ocr_used = False
+    if name.endswith(".pdf"):
+        md, ocr_used = _pdf_to_markdown(data)
+    elif name.endswith(".docx"):
+        md = _docx_to_markdown(data)
+    else:
+        raise IngestionError("unsupported file type (need .pdf or .docx)")
+    md = preprocess(md)
+    if not md:
+        raise IngestionError("no extractable text (scanned without OCR engine, or empty document)")
+    return md, ocr_used

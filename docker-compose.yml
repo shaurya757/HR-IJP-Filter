@@ -1,0 +1,29 @@
+services:
+  db:
+    image: paradedb/paradedb:latest-pg17
+    environment:
+      POSTGRES_USER: ijp
+      POSTGRES_PASSWORD: ijp
+      POSTGRES_DB: ijp
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ijp -d ijp"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  app:
+    build: .
+    ports:
+      - "8000:8000"
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://ijp:ijp@db:5432/ijp
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:

@@ -1,0 +1,6 @@
+.env
+__pycache__/
+.venv/
+.superpowers/
+*.egg-info/
+.pytest_cache
