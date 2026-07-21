@@ -13,21 +13,17 @@ class Keyword(BaseModel):
     aliases: list[str]
 
 
-class ResumeSkill(BaseModel):
-    name: str            # canonical, lowercase — "postgresql"
-    aliases: list[str]   # ["postgres", "psql"]
-
-
 class ResumeProfile(BaseModel):
-    skills: list[ResumeSkill]
+    # ponytail: lean contract — no per-skill aliases (JD-side aliases cover variant
+    # matching) and no responsibilities/achievements lists (folded into summary).
+    # Cuts LLM output ~4x; restore fields only if match quality measurably drops.
+    skills: list[str]                    # canonical lowercase — "postgresql"
     total_years_experience: float | None
     companies: list[str]
     titles: list[str]
     education: list[str]
     certifications: list[str]
-    summary: str                 # LLM-written professional narrative (embedded)
-    responsibilities: list[str]  # normalized bullets (embedded)
-    achievements: list[str]      # (embedded)
+    summary: str                         # <=150 words, includes key responsibilities/achievements (embedded)
 
 
 class JobProfile(BaseModel):

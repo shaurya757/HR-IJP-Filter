@@ -1,5 +1,9 @@
+import asyncio
 import logging
+import os
+import re
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import psycopg
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
@@ -7,8 +11,11 @@ from openai import OpenAIError
 from psycopg import OperationalError
 from starlette.concurrency import run_in_threadpool
 
+from fastapi.responses import PlainTextResponse
+
 from src.hr_ijp_filter.db import (
     get_resume,
+    get_resume_raw,
     insert_embeddings,
     insert_resume,
     resumes_requiring_extraction,
@@ -80,24 +87,29 @@ async def upload_job_description_text(request: Request) -> JobProfile:
 
 MAX_FILES = 20
 MAX_FILE_BYTES = 5 * 1024 * 1024
+# ponytail: caps concurrent LLM extractions per batch; raise if the vLLM server has headroom
+INGEST_CONCURRENCY = int(os.environ.get("INGEST_CONCURRENCY") or 4)
+
+_FILENAME_BAD_CHARS = re.compile(r'[\x00-\x1f",;\\]')
+
+
+def _clean_filename(name: str | None) -> str:
+    """Defensive normalization of client-supplied filenames: strip path components
+    (traversal), replace control chars and multipart-hostile chars (",;\\) with _.
+    Extension is preserved, so the pdf/docx dispatch in to_markdown is unaffected."""
+    base = os.path.basename((name or "").replace("\\", "/"))
+    base = _FILENAME_BAD_CHARS.sub("_", base).strip()
+    return base[:255] or "unnamed"
 
 
 def _embed_profile(resume_id, profile: ResumeProfile) -> None:
-    texts = {
-        "summary": profile.summary.strip(),
-        "responsibilities": "\n".join(profile.responsibilities),
-        "achievements": "\n".join(profile.achievements),
-    }
-    texts = {k: v for k, v in texts.items() if v}
-    if not texts:
+    """One embedding per resume: the summary (which folds in responsibilities/achievements)."""
+    text = profile.summary.strip()
+    if not text:
         return
     try:
-        keys = list(texts)
-        vectors = embed([texts[k] for k in keys])
-        insert_embeddings(
-            resume_id,
-            [(k, MODEL_NAME, DIMS, v, texts[k]) for k, v in zip(keys, vectors)],
-        )
+        vec = embed([text])[0]
+        insert_embeddings(resume_id, [("summary", MODEL_NAME, DIMS, vec, text)])
     except Exception:
         # ponytail: embedding failure must not fail ingestion — resume stays BM25-searchable
         logger.exception("embedding failed for resume %s", resume_id)
@@ -155,12 +167,16 @@ async def upload_resumes(
         data = await f.read()
         if len(data) > MAX_FILE_BYTES:
             raise HTTPException(status_code=422, detail="each file must be 5 MB or less")
-        payloads.append((f.filename or "unnamed", data))
+        payloads.append((_clean_filename(f.filename), data))
+    sem = asyncio.Semaphore(INGEST_CONCURRENCY)
+
+    async def _bounded(name: str, data: bytes) -> ResumeUploadResult:
+        async with sem:
+            return await run_in_threadpool(_ingest_one, name, data, job_scope)
+
     try:
-        results = [
-            await run_in_threadpool(_ingest_one, name, data, job_scope)
-            for name, data in payloads
-        ]
+        # gather preserves input order; up to INGEST_CONCURRENCY files in flight at once
+        results = await asyncio.gather(*(_bounded(n, d) for n, d in payloads))
     except ConfigurationError:
         logger.exception("resume ingestion misconfigured")
         raise HTTPException(status_code=500, detail="server misconfigured")
@@ -175,17 +191,22 @@ def retry_extraction() -> RetryExtractionResponse:
     """Re-run LLM extraction for resumes stored degraded (requires_extraction)."""
     try:
         rows = resumes_requiring_extraction()
-        succeeded = 0
-        for rid, raw_md in rows:
+
+        def _retry_one(row: tuple) -> bool:
+            rid, raw_md = row
             try:
                 candidate = extract_resume_profile(raw_md)
                 if not profile_is_usable(candidate):
-                    continue
+                    return False
                 update_resume_extraction(rid, candidate.model_dump(), profile_search_text(candidate))
                 _embed_profile(rid, candidate)
-                succeeded += 1
+                return True
             except (ExtractionError, OpenAIError):
                 logger.exception("retry extraction failed for %s", rid)
+                return False
+
+        with ThreadPoolExecutor(max_workers=INGEST_CONCURRENCY) as pool:
+            succeeded = sum(pool.map(_retry_one, rows))
         return RetryExtractionResponse(attempted=len(rows), succeeded=succeeded)
     except ConfigurationError:
         logger.exception("retry extraction misconfigured")
@@ -208,6 +229,22 @@ def fetch_resume(resume_id: uuid.UUID):
     if row is None:
         raise HTTPException(status_code=404, detail="resume not found")
     return row
+
+
+@router.get("/resumes/{resume_id}/raw", response_class=PlainTextResponse)
+def fetch_resume_raw(resume_id: uuid.UUID):
+    """The converted text exactly as the LLM saw it (post-OCR, post-preprocess)."""
+    try:
+        raw = get_resume_raw(resume_id)
+    except ConfigurationError:
+        logger.exception("raw resume fetch misconfigured")
+        raise HTTPException(status_code=500, detail="server misconfigured")
+    except OperationalError:
+        logger.exception("database unreachable during raw resume fetch")
+        raise HTTPException(status_code=503, detail="database unavailable")
+    if raw is None:
+        raise HTTPException(status_code=404, detail="resume not found")
+    return raw
 
 
 @router.post("/match")

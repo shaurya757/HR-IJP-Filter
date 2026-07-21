@@ -4,7 +4,6 @@ from src.hr_ijp_filter.models import (
     Keyword,
     MatchRequest,
     ResumeProfile,
-    ResumeSkill,
     ResumeUploadResult,
     RetryExtractionResponse,
 )
@@ -34,17 +33,15 @@ def test_min_years_experience_accepts_null():
 
 def test_resume_profile_shape():
     p = ResumeProfile(
-        skills=[ResumeSkill(name="postgresql", aliases=["postgres", "psql"])],
+        skills=["postgresql", "fastapi"],
         total_years_experience=1.5,
         companies=["Credlix"],
         titles=["Software Engineer Intern"],
         education=["B.E. Computer Engineering, Thapar Institute"],
         certifications=[],
         summary="Backend engineer with internship experience.",
-        responsibilities=["Built voice-agent framework"],
-        achievements=["Top 6 of 50+ teams"],
     )
-    assert p.skills[0].aliases == ["postgres", "psql"]
+    assert p.skills == ["postgresql", "fastapi"]
     assert p.total_years_experience == 1.5
 
 

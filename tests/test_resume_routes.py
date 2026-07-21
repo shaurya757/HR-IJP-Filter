@@ -124,13 +124,13 @@ def test_configuration_error_still_500(monkeypatch):
     assert r.json()["detail"] == "server misconfigured"
 
 
-from src.hr_ijp_filter.models import ResumeProfile, ResumeSkill
+from src.hr_ijp_filter.models import ResumeProfile
 from src.hr_ijp_filter.services import ExtractionError
 
 _PROFILE = ResumeProfile(
-    skills=[ResumeSkill(name="python", aliases=["py"])],
+    skills=["python"],
     total_years_experience=2.0, companies=[], titles=[], education=[],
-    certifications=[], summary="Engineer.", responsibilities=["did x"], achievements=[],
+    certifications=[], summary="Engineer.",
 )
 
 _PDF_FILES = {"files": ("a.pdf", b"%PDF fake", "application/pdf")}
@@ -215,7 +215,7 @@ def test_upload_junk_profile_treated_as_extraction_failure(monkeypatch):
 
     junk = ResumeProfile(
         skills=[], total_years_experience=None, companies=[], titles=[],
-        education=[], certifications=[], summary="", responsibilities=[], achievements=[],
+        education=[], certifications=[], summary="",
     )
     monkeypatch.setattr("src.hr_ijp_filter.routes.extract_resume_profile", lambda md: junk)
     r = client.post("/resumes", files=[("files", _PDF_FILES["files"])])
@@ -269,7 +269,7 @@ def test_retry_extraction_junk_profile_not_counted(monkeypatch):
 
     junk = ResumeProfile(
         skills=[], total_years_experience=None, companies=[], titles=[],
-        education=[], certifications=[], summary="", responsibilities=[], achievements=[],
+        education=[], certifications=[], summary="",
     )
     monkeypatch.setattr("src.hr_ijp_filter.routes.extract_resume_profile", lambda md: junk)
 
@@ -297,3 +297,78 @@ def test_retry_extraction_database_error_503(monkeypatch):
     r = client.post("/resumes/retry-extraction")
     assert r.status_code == 503
     assert r.json()["detail"] == "database unavailable"
+
+
+def test_batch_ingestion_runs_concurrently(monkeypatch):
+    import time as _time
+
+    inserted = {}
+    _patch_happy_path(monkeypatch, inserted)
+
+    def slow_extract(md):
+        _time.sleep(0.3)
+        return _PROFILE
+
+    monkeypatch.setattr("src.hr_ijp_filter.routes.extract_resume_profile", slow_extract)
+    files = [("files", (f"cv{i}.pdf", b"%PDF fake", "application/pdf")) for i in range(3)]
+    t = _time.perf_counter()
+    r = client.post("/resumes", files=files)
+    elapsed = _time.perf_counter() - t
+    assert r.status_code == 200
+    names = [x["filename"] for x in r.json()["results"]]
+    assert names == ["cv0.pdf", "cv1.pdf", "cv2.pdf"]  # gather preserves input order
+    assert elapsed < 0.75, f"batch took {elapsed:.2f}s — sequential would be >=0.9s"
+
+
+def test_retry_extraction_runs_concurrently(monkeypatch):
+    import time as _time
+
+    rows = [(uuid.uuid4(), f"md {i}") for i in range(3)]
+    monkeypatch.setattr("src.hr_ijp_filter.routes.resumes_requiring_extraction", lambda: rows)
+
+    def slow_extract(md):
+        _time.sleep(0.3)
+        return _PROFILE
+
+    monkeypatch.setattr("src.hr_ijp_filter.routes.extract_resume_profile", slow_extract)
+    monkeypatch.setattr("src.hr_ijp_filter.routes.update_resume_extraction", lambda r, p, s: None)
+    monkeypatch.setattr("src.hr_ijp_filter.routes.embed", lambda texts: [[0.0] * 3 for _ in texts])
+    monkeypatch.setattr("src.hr_ijp_filter.routes.insert_embeddings", lambda rid, rows: None)
+    t = _time.perf_counter()
+    r = client.post("/resumes/retry-extraction")
+    elapsed = _time.perf_counter() - t
+    assert r.json() == {"attempted": 3, "succeeded": 3}
+    assert elapsed < 0.75, f"retry took {elapsed:.2f}s — sequential would be >=0.9s"
+
+
+def test_filename_sanitized_before_storage(monkeypatch):
+    inserted = {}
+    _patch_happy_path(monkeypatch, inserted)
+    weird = 'Manager Sourcing, Procurement; "Material"\\Management.pdf'
+    r = client.post("/resumes", files=[("files", (weird, b"%PDF fake", "application/pdf"))])
+    assert r.status_code == 200
+    stored = r.json()["results"][0]["filename"]
+    assert stored == inserted["filename"]
+    for ch in ',";\\':
+        assert ch not in stored
+    assert stored.endswith(".pdf")
+
+
+def test_filename_path_traversal_stripped(monkeypatch):
+    inserted = {}
+    _patch_happy_path(monkeypatch, inserted)
+    r = client.post("/resumes", files=[("files", ("../../etc/passwd.pdf", b"%PDF", "application/pdf"))])
+    assert r.json()["results"][0]["filename"] == "passwd.pdf"
+
+
+def test_fetch_resume_raw(monkeypatch):
+    monkeypatch.setattr("src.hr_ijp_filter.routes.get_resume_raw", lambda rid: "# Raw resume text")
+    r = client.get(f"/resumes/{uuid.uuid4()}/raw")
+    assert r.status_code == 200
+    assert r.text == "# Raw resume text"
+    assert r.headers["content-type"].startswith("text/plain")
+
+
+def test_fetch_resume_raw_404(monkeypatch):
+    monkeypatch.setattr("src.hr_ijp_filter.routes.get_resume_raw", lambda rid: None)
+    assert client.get(f"/resumes/{uuid.uuid4()}/raw").status_code == 404

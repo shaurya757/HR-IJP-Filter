@@ -38,12 +38,12 @@ def _all_terms(profile: JobProfile) -> list[str]:
 
 
 def profile_search_text(profile: ResumeProfile) -> str:
-    """BM25 document text from the extracted objective profile (summary stays vector-side)."""
-    parts: list[str] = []
-    for s in profile.skills:
-        parts.append(s.name)
-        parts.extend(s.aliases)
-    parts += profile.titles + profile.companies + profile.education + profile.certifications
+    """BM25 document text from the extracted objective profile (summary stays vector-side).
+    Canonical skill names only — variant matching comes from the JD-side aliases in the query."""
+    parts = (
+        profile.skills + profile.titles + profile.companies
+        + profile.education + profile.certifications
+    )
     return " ".join(parts)
 
 

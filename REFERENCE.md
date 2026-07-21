@@ -49,8 +49,7 @@ Creates the FastAPI app and mounts all routes from the router. **Never edit this
 | ---------------- | -------------------- | ----- |
 | `jobDescription` | `job_description`    | `str` (1–20000 chars) |
 | `Keyword`        | `keyword`, `aliases` | `str`, `list[str]` |
-| `ResumeSkill`    | `name`, `aliases`    | `str` (canonical lowercase), `list[str]` |
-| `ResumeProfile`  | `skills`, `total_years_experience`, `companies`, `titles`, `education`, `certifications`, `summary`, `responsibilities`, `achievements` | `list[ResumeSkill]`, `float \| None`, `list[str]`, `list[str]`, `list[str]`, `list[str]`, `str`, `list[str]`, `list[str]` |
+| `ResumeProfile`  | `skills`, `total_years_experience`, `companies`, `titles`, `education`, `certifications`, `summary` | `list[str]` (canonical lowercase), `float \| None`, `list[str]`, `list[str]`, `list[str]`, `list[str]`, `str` (≤150 words, folds in responsibilities/achievements) |
 | `JobProfile`     | `must_have`, `nice_to_have`, `min_years_experience`, `education`, `certifications`, `summary` | `list[Keyword]`, `list[Keyword]`, `int \| None`, `list[str]`, `list[str]`, `str` (default `""`) |
 | `ResumeUploadResult` | `filename`, `status`, `resume_id`, `sections`, `reason`, `extracted`, `ocr_used` | `str`, `"ok"\|"failed"`, `str \| None`, `list[str] \| None`, `str \| None`, `bool \| None`, `bool \| None` |
 | `ResumeUploadResponse` | `results` | `list[ResumeUploadResult]` |
@@ -59,7 +58,7 @@ Creates the FastAPI app and mounts all routes from the router. **Never edit this
 | `MatchResponse`  | `results` | `list[MatchResult]` |
 | `RetryExtractionResponse` | `attempted`, `succeeded` | `int`, `int` |
 
-`ResumeProfile.summary`/`responsibilities`/`achievements` are the fields embedded into `resume_embeddings` (see the data-model paragraph below). `MatchResult.bm25_rank`/`vector_rank` are 1-based ranks within that leg's top-200 pool; `None` means the resume didn't place in that leg.
+`ResumeProfile.summary` is the single field embedded into `resume_embeddings` (resume-side skill aliases were dropped deliberately — the JD-side aliases in the BM25 query cover variant matching, and the lean output contract is ~3.5x faster to generate) (see the data-model paragraph below). `MatchResult.bm25_rank`/`vector_rank` are 1-based ranks within that leg's top-200 pool; `None` means the resume didn't place in that leg.
 
 To add a new model:
 
@@ -132,7 +131,7 @@ Each stored resume carries three distinct artifacts, each serving a different st
 
 1. **Raw markdown** (`resumes.raw_markdown`) — the source of truth; the exact text extracted from the uploaded file (with OCR where needed), preprocessed but otherwise unmodified. Never regenerated from anything else.
 2. **`profile` jsonb** (`resumes.profile`) — the structured `ResumeProfile` from LLM extraction (skills, experience, companies, titles, education, certifications, summary, responsibilities, achievements). Its objective fields (skills/titles/companies/education/certifications) feed `search_text` for BM25 via `profile_search_text`. `search_text` is **app-written**, not a Postgres generated column — the app decides which text to index based on whether extraction succeeded.
-3. **LLM summary fields** (`summary`, `responsibilities`, `achievements` inside `profile`) — embedded per-section into `resume_embeddings` (one row per section per model) and used for the vector-search leg.
+3. **LLM summary** (`summary` inside `profile`, ≤150 words incl. key responsibilities/achievements) — embedded into `resume_embeddings` (one row per section per model) and used for the vector-search leg.
 
 For rows still flagged `requires_extraction` (extraction never succeeded, or hasn't been retried yet), `search_text` falls back to the raw objective sections (`raw_search_text`) instead of the profile — those resumes stay BM25-searchable even with no LLM profile, but are excluded from the vector leg (no embeddings exist for them) until a retry succeeds.
 
@@ -160,16 +159,22 @@ For rows still flagged `requires_extraction` (extraction never succeeded, or has
   - One bad file doesn't fail the batch; DB errors also surface per-file as `"storage error"` (retry only the failed ones); `422` for 0/>20 files, oversize, or invalid `job_scope`; `500` misconfigured (missing API key — raised, not swallowed).
 - **Purpose:** Bulk/single resume ingestion with best-effort structured extraction; the degraded path exists so a single flaky LLM call never loses an upload.
 
-> ⚠️ **Deliberate trade-off — synchronous extraction.** `POST /resumes` calls the LLM
-> once per file inside the request: a 20-file batch on the free-tier model can take
-> minutes. Fine for an internal tool. **To change later:** move the
-> `extract_resume_profile` call in `routes._ingest_one` to a background worker and
-> let `requires_extraction` + `POST /resumes/retry-extraction` drive the queue.
+> ⚠️ **Deliberate trade-off — extraction inside the request.** `POST /resumes` calls the
+> LLM per file inside the request. Files run concurrently (up to `INGEST_CONCURRENCY`,
+> default 4, same knob for the retry endpoint), so a 20-file batch ≈ 5 waves × one
+> extraction time — but the HTTP request still blocks until the whole batch is done.
+> Fine for an internal tool. **To change later:** move the `extract_resume_profile`
+> call in `routes._ingest_one` to a background worker and let `requires_extraction` +
+> `POST /resumes/retry-extraction` drive the queue.
 >
 > 🔧 **TODO(handover):** job-scope buckets are hardcoded in `models.JOB_SCOPES` —
 > the client will define the real list; edit that one set.
 
 Known limitations (observed live, accepted): a **non-resume PDF** can pass the usability gate when the LLM writes a non-empty summary about it — the row is BM25-invisible (empty `search_text`) and its lone summary embedding never surfaces in a real top-k, but it does occupy a row; tighten `profile_is_usable` if junk rows accumulate. And if **embedding insertion fails transiently** after a successful extraction, the resume stays BM25-only (`requires_extraction` is false, so the retry endpoint won't re-embed it) — re-upload the file to recover.
+
+### `GET /resumes/{resume_id}/raw`
+- **Response:** `text/plain` — the converted resume text exactly as the LLM saw it (post-OCR, post-preprocess). `404` unknown id, `503` db unavailable.
+- **Purpose:** Inspect/debug what extraction and BM25 fallback were fed, without querying the DB (`raw_markdown` is deliberately excluded from `GET /resumes/{id}`).
 
 ### `POST /resumes/retry-extraction`
 - **Request body:** none.
@@ -250,7 +255,7 @@ uv run --env-file .env pytest tests/test_live.py -v -s   # live extraction check
 
 **Env vars:** `DATABASE_URL` (required for resume endpoints; compose sets it for the app service; local dev: `postgresql://ijp:ijp@localhost:5432/ijp`).
 
-**Resume-extraction LLM routing:** `RESUME_LLM_BASE_URL` / `RESUME_LLM_API_KEY` / `RESUME_LLM_MODEL` — when `RESUME_LLM_BASE_URL` is set, resume extraction (`POST /resumes`, `POST /resumes/retry-extraction`) calls that OpenAI-compatible server instead of OpenRouter (this will be the client's self-hosted box; IP to be provided — set it here once known). `RESUME_LLM_API_KEY` is optional (self-hosted servers often need none). `RESUME_LLM_MODEL` picks the served model, falling back to `OPENROUTER_MODEL` and then the free-tier default if unset. Until `RESUME_LLM_BASE_URL` is set, resume extraction falls back to the same `OPENROUTER_*` client and model as job-description extraction. **Job-description extraction (`POST /jobDescription*`) always uses `OPENROUTER_*` — it never reads `RESUME_LLM_*`.**
+**Resume-extraction LLM routing:** `RESUME_LLM_BASE_URL` / `RESUME_LLM_API_KEY` / `RESUME_LLM_MODEL` — when `RESUME_LLM_BASE_URL` is set, resume extraction (`POST /resumes`, `POST /resumes/retry-extraction`) calls that OpenAI-compatible server instead of OpenRouter (this will be the client's self-hosted box; IP to be provided — set it here once known). `RESUME_LLM_API_KEY` is optional (self-hosted servers often need none). `RESUME_LLM_MODEL` picks the served model, falling back to `OPENROUTER_MODEL` and then the free-tier default if unset. Until `RESUME_LLM_BASE_URL` is set, resume extraction falls back to the same `OPENROUTER_*` client and model as job-description extraction. **Job-description extraction (`POST /jobDescription*`) always uses `OPENROUTER_*` — it never reads `RESUME_LLM_*`.** `RESUME_LLM_TIMEOUT` (seconds, default 60) bounds each extraction call — raise it if long resumes time out on a slow self-hosted model. `INGEST_CONCURRENCY` (default 4) caps how many files extract in parallel per upload/retry batch — raise it if the LLM server has headroom.
 
 ```bash
 docker compose up -d          # full stack: Postgres (pgvector-ready) + API on :8000

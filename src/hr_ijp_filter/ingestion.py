@@ -1,5 +1,6 @@
 import io
 import re
+import zipfile
 from collections import Counter
 
 import pymupdf
@@ -31,6 +32,7 @@ _OCR_E_BULLET = re.compile(r"^[ \t]*e«?[ \t]+(?=[A-Za-z0-9])", re.MULTILINE)  #
 _EMPTY_HEADING = re.compile(r"^#{1,6}\s*$")
 
 _OCR_DPI = 300  # 150 loses bottom-of-page text on dense resumes; 300 and 400 test identical
+MIN_RESUME_CHARS = 200  # ponytail: below this it's junk, not a resume; raise if a legit micro-CV ever appears
 
 
 def preprocess(md: str) -> str:
@@ -89,12 +91,51 @@ def _pdf_to_markdown(data: bytes) -> tuple[str, bool]:
         raise IngestionError(f"could not parse PDF ({e.__class__.__name__})") from e
 
 
+_DOCX_REL = re.compile(rb"<Relationship\b[^>]*?/>")
+# 1x1 transparent PNG used to replace externally-linked images (tracking pixels)
+_DUMMY_PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+    "0000000d4944415478da63fcffffff3f0300050001010027dd8f0000000049454e44ae426082"
+)
+
+
+def _strip_external_images(data: bytes) -> bytes:
+    """Job-portal DOCX exports (Naukri et al.) embed tracking pixels as images with an
+    external http Target; mammoth (markitdown's engine) only loads images from inside
+    the archive and dies with KeyError. Redirect such rels to an embedded dummy PNG.
+    Returns the original bytes untouched when nothing needs patching."""
+    try:
+        src = zipfile.ZipFile(io.BytesIO(data))
+        out_buf = io.BytesIO()
+        patched = False
+        with zipfile.ZipFile(out_buf, "w", zipfile.ZIP_DEFLATED) as out:
+            for item in src.infolist():
+                content = src.read(item.filename)
+                if item.filename.endswith(".rels"):
+                    def _sub(m: "re.Match[bytes]") -> bytes:
+                        nonlocal patched
+                        rel = m.group(0)
+                        if b'/image"' in rel and b'Target="http' in rel:
+                            patched = True
+                            rel = re.sub(rb'Target="[^"]*"', b'Target="media/stripped_external.png"', rel)
+                            rel = re.sub(rb'\s*TargetMode="[^"]*"', b"", rel)
+                        return rel
+
+                    content = _DOCX_REL.sub(_sub, content)
+                out.writestr(item, content)
+            if patched:
+                out.writestr("word/media/stripped_external.png", _DUMMY_PNG)
+        return out_buf.getvalue() if patched else data
+    except Exception:
+        return data  # malformed zip etc. — let the converter produce the real error
+
+
 def _docx_to_markdown(data: bytes) -> str:
     if not data.startswith(b"PK"):
         raise IngestionError("could not parse DOCX (not a valid .docx file)")
     try:
         result = _MARKITDOWN.convert_stream(
-            io.BytesIO(data), stream_info=StreamInfo(extension=".docx")
+            io.BytesIO(_strip_external_images(data)), stream_info=StreamInfo(extension=".docx")
         )
         return result.text_content
     except Exception as e:
@@ -114,4 +155,10 @@ def to_markdown(filename: str, data: bytes) -> tuple[str, bool]:
     md = preprocess(md)
     if not md:
         raise IngestionError("no extractable text (scanned without OCR engine, or empty document)")
+    if len(md) < MIN_RESUME_CHARS:
+        # guards LLM hallucination: sent a near-empty input, the model invents a full
+        # candidate profile. A real resume is never this short; fail loudly instead.
+        raise IngestionError(
+            f"extracted only {len(md)} characters — too little content for a resume"
+        )
     return md, ocr_used

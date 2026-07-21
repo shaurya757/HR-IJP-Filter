@@ -2,7 +2,7 @@ import uuid
 from unittest.mock import patch
 
 from src.hr_ijp_filter.matching import build_bm25_query, match, profile_search_text, raw_search_text, rrf
-from src.hr_ijp_filter.models import JobProfile, Keyword, ResumeProfile, ResumeSkill
+from src.hr_ijp_filter.models import JobProfile, Keyword, ResumeProfile
 
 PROFILE = JobProfile(
     must_have=[Keyword(keyword="kubernetes", aliases=["k8s"])],
@@ -78,17 +78,17 @@ def test_matched_keywords_respect_word_boundaries():
 
 def _resume_profile():
     return ResumeProfile(
-        skills=[ResumeSkill(name="postgresql", aliases=["postgres", "psql"])],
+        skills=["postgresql", "fastapi"],
         total_years_experience=2.0,
         companies=["Credlix"], titles=["Software Engineer Intern"],
         education=["B.E. Computer Engineering"], certifications=["AWS SAA"],
-        summary="ignored here", responsibilities=["r"], achievements=["a"],
+        summary="ignored here",
     )
 
 
-def test_profile_search_text_has_aliases_and_objective_fields():
+def test_profile_search_text_has_objective_fields():
     text = profile_search_text(_resume_profile())
-    for expected in ("postgresql", "postgres", "psql", "Credlix",
+    for expected in ("postgresql", "fastapi", "Credlix",
                      "Software Engineer Intern", "B.E. Computer Engineering", "AWS SAA"):
         assert expected in text
     assert "ignored here" not in text  # summary is vector-side, not BM25-side

@@ -46,7 +46,7 @@ _SCHEMA_STATEMENTS = [
 # ponytail: no HNSW index — exact cosine scan is milliseconds at tens-of-thousands
 # scale, and an untyped vector column stays model/dims-agnostic. Add a typed
 # column + HNSW when the pool outgrows exact scan.
-# Embeddings come from the LLM profile's summary/responsibilities/achievements fields;
+# Embeddings come from the LLM profile's summary field;
 # search_text comes from the extracted profile (raw objective sections as fallback).
 
 _schema_ready = False
@@ -147,6 +147,15 @@ def get_resume(resume_id: uuid.UUID) -> dict | None:
         "requires_extraction": row[7],
         "ocr_used": row[8],
     }
+
+
+def get_resume_raw(resume_id: uuid.UUID) -> str | None:
+    with _connect() as conn:
+        _ensure_schema(conn)
+        row = conn.execute(
+            "SELECT raw_markdown FROM resumes WHERE id = %s", (resume_id,)
+        ).fetchone()
+    return row[0] if row else None
 
 
 def insert_embeddings(

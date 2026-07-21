@@ -1,9 +1,12 @@
+import threading
+
 from src.hr_ijp_filter.services import ConfigurationError
 
 MODEL_NAME = "BAAI/bge-small-en-v1.5"
 DIMS = 384
 
 _model = None  # loaded once per process, same singleton pattern as markitdown/Tesseract
+_lock = threading.Lock()  # ingestion is now concurrent; serialize load + encode (encode is ~ms, LLM dominates)
 
 
 def _get_model():
@@ -26,7 +29,8 @@ def _get_model():
 
 def embed(texts: list[str]) -> list[list[float]]:
     """Swap point: to change models, edit MODEL_NAME/DIMS and this body only."""
-    model = _get_model()
-    # Encode individually to ensure deterministic behavior regardless of batch size
-    vectors = [model.encode(text, normalize_embeddings=True) for text in texts]
+    with _lock:
+        model = _get_model()
+        # Encode individually to ensure deterministic behavior regardless of batch size
+        vectors = [model.encode(text, normalize_embeddings=True) for text in texts]
     return [v.tolist() for v in vectors]
